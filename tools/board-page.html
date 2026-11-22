@@ -1,0 +1,191 @@
+<title>__TITLE__</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Assistant:wght@400;600;800&family=Frank+Ruhl+Libre:wght@700&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* Right-to-left board: filter bar, then tasks grouped by life area; a row opens its updates and the actions, which
+   build a message for the right Telegram bot (copy, then open the bot). */
+:root {
+  --bg: #f3f5f2; --surface: #ffffff; --fg: #1c2420; --muted: #5e6a64; --line: #dbe1dc; --accent: #0f6b5c; --hover: #edf2ee;
+  --chip: #e9eeea; --p0: #c0392b; --p1: #b56f00; --p2: #0f6b5c; --p3: #7a847f; --warn: #b56f00; --bad: #c0392b;
+  --font-body: "Assistant", "Segoe UI", Arial, sans-serif; --font-head: "Frank Ruhl Libre", "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121614; --surface: #1a201d; --fg: #e4ebe6; --muted: #9aa69f; --line: #2b3430; --accent: #5cc2ad; --hover: #212925;
+  --chip: #242c28; --p0: #ef7a6c; --p1: #e2a64e; --p2: #5cc2ad; --p3: #9aa39e; --warn: #e2a64e; --bad: #ef7a6c; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121614; --surface: #1a201d; --fg: #e4ebe6; --muted: #9aa69f; --line: #2b3430; --accent: #5cc2ad; --hover: #212925;
+  --chip: #242c28; --p0: #ef7a6c; --p1: #e2a64e; --p2: #5cc2ad; --p3: #9aa39e; --warn: #e2a64e; --bad: #ef7a6c; color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--fg); font: 15px/1.5 var(--font-body); padding-inline: 16px; padding-block: 0 48px }
+main { max-width: 1400px; margin: 0 auto }
+header { padding-block: 20px 4px; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; justify-content: space-between }
+h1 { font: 700 1.6rem/1.2 var(--font-head); margin: 0; text-wrap: balance }
+.updated, .count { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-block: 10px; position: sticky; top: env(safe-area-inset-top, 0px); background: var(--bg); z-index: 2 }
+.bar input, .bar select { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--fg); min-width: 0 }
+.bar input { flex: 1 1 220px }
+.bar button { font: inherit; font-size: .88rem; padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--fg); cursor: pointer }
+.bar button[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface) }
+table { border-collapse: collapse; width: 100%; min-width: 820px; font-variant-numeric: tabular-nums }
+th { position: sticky; top: 0; background: var(--surface); text-align: start; font-size: .8rem; font-weight: 600; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--line); cursor: pointer; white-space: nowrap; user-select: none }
+th[aria-sort="ascending"]::after { content: " ▲" } th[aria-sort="descending"]::after { content: " ▼" }
+td { padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; unicode-bidi: plaintext; text-align: start }
+tr.row { cursor: pointer } tr.row:hover td { background: var(--hover) }
+tr.task td:first-child { border-inline-start: 4px solid var(--pc); font-weight: 800; color: var(--pc); white-space: nowrap }
+.slug { display: block; font: 500 .72rem var(--font-mono); color: var(--muted); direction: ltr; text-align: right }
+.title { font-weight: 600 }
+.chip { display: inline-block; font-size: .78rem; padding: 1px 9px; border-radius: 999px; background: var(--chip); white-space: nowrap }
+.chip.waiting { color: var(--warn) }
+.age { white-space: nowrap } .age.w { color: var(--warn); font-weight: 800 } .age.b { color: var(--bad); font-weight: 800 }
+.small { font-size: .85rem; color: var(--muted) }
+.due-soon { color: var(--bad); font-weight: 800 }
+tr.group td { background: var(--bg); font-size: .95rem; padding-block: 9px }
+tr.group b { font-size: 1.02rem } .bot { font: 500 .75rem var(--font-mono); color: var(--muted); direction: ltr; unicode-bidi: isolate }
+tr.detail td { background: var(--bg); font-size: .9rem; padding: 10px 24px 14px 14px }
+tr.detail h3 { font-size: .8rem; font-weight: 800; color: var(--muted); margin: 8px 0 3px }
+tr.detail ul { margin: 0; padding-inline-start: 18px; display: grid; gap: 3px }
+.acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px }
+.acts :is(button, select, input) { font: inherit; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--fg) }
+.acts button { cursor: pointer } .acts input { width: 20em; max-width: 60vw } .ask[hidden] { display: none } .ask { display: flex; gap: 6px }
+a { color: var(--accent) } code { font: .82rem var(--font-mono) }
+.empty { color: var(--muted); padding: 24px; text-align: center }
+#draft { position: sticky; bottom: 0; display: none; flex-wrap: wrap; gap: 8px; padding: 10px 0; background: var(--bg); border-top: 1px solid var(--line) }
+#draft.on { display: flex } #draft textarea { flex: 1 1 320px; min-height: 4.5em; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--fg) }
+#draft .btns { display: flex; flex-direction: column; gap: 6px }
+#draft :is(button, a) { font: inherit; padding: 5px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; text-align: center; text-decoration: none }
+#draft a { background: var(--accent); color: var(--bg); border-color: var(--accent) }
+.news { margin-block: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface) }
+.news summary { cursor: pointer; padding: 9px 12px; font-weight: 600 } .news ul { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 4px }
+.news label { display: flex; gap: 8px; align-items: baseline; unicode-bidi: plaintext } .news .nid { font: 500 .75rem var(--font-mono); color: var(--muted) }
+.news button { font: inherit; margin: 0 12px 12px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--fg); cursor: pointer }
+#msg { padding: 6px 0; color: var(--muted); min-height: 1.5em }
+@media (prefers-reduced-motion: no-preference) { tr.row td { transition: background .12s } }
+</style>
+<main dir="rtl" lang="he">
+  <header><h1>__TITLE__</h1><span class="updated">עודכן __UPDATED__</span></header>
+  <div class="bar">
+    <input id="q" type="search" placeholder="חיפוש: כותרת, אדם, קבוצה…" aria-label="חיפוש משימות">
+    <button data-p="" aria-pressed="true">הכול</button>
+    <button data-p="P0" aria-pressed="false">P0</button>
+    <button data-p="P1" aria-pressed="false">P1</button>
+    <button data-p="P2" aria-pressed="false">P2</button>
+    <button data-p="P3" aria-pressed="false">P3</button>
+    <select id="f-status" aria-label="סטטוס"><option value="">כל הסטטוסים</option></select>
+    <select id="f-area" aria-label="תחום"><option value="">כל התחומים</option></select>
+    <span class="count" id="count"></span>
+  </div>
+  <details class="news" id="news" hidden><summary></summary><ul></ul><button id="ack">סימון שנקראו</button></details>
+  <div class="wrap"><table>
+    <thead><tr>
+      <th data-k="pri">עדיפות</th><th data-k="title">משימה</th><th data-k="st">סטטוס</th><th data-k="age">ממתין</th>
+      <th data-k="last">עדכון אחרון</th><th data-k="due">יעד</th><th data-k="done">מתי זה גמור</th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+  <div id="draft"><textarea id="dt" aria-label="הודעה לשלוח בטלגרם"></textarea>
+    <div class="btns"><button id="dc">העתקה</button><a id="db" target="_blank" rel="noopener" href="#">פתיחה בטלגרם</a><button id="dx">ניקוי</button></div></div>
+  <div id="msg" role="status"></div>
+</main>
+<script>
+const TASKS = __DATA__, ARCH = __ARCH__, NEWS = __NEWS__, NCOL = 7;
+const AREAS = __AREAS__.map(([g, r]) => [g, new RegExp(r)]), BOTS = __BOTS__.map(([r, b]) => [new RegExp(r), b]);
+const OTHER = "אחר", ST = { new: "חדש", waiting: "ממתין לאחרים", done: "סגור" };
+const today = new Date(new Date().toISOString().slice(0, 10));
+const days = d => d ? Math.round((new Date(d) - today) / 864e5) : null;
+const botOf = a => (BOTS.find(([r]) => r.test(a)) || [, ""])[1];
+TASKS.forEach((t, i) => { t.i = i; t.age = t.since ? -days(t.since) : -1; t.group = (AREAS.find(([, r]) => r.test(t.area)) || [OTHER])[0] });
+const GROUPS = [...AREAS.map(([g]) => g), OTHER].filter((g, i, a) => a.indexOf(g) === i);
+const S = (k, d) => { try { return localStorage.getItem(k) ?? d } catch (e) { return d } };
+const W = (k, v) => { try { localStorage.setItem(k, v) } catch (e) {} };
+let pri = S("pri", ""), st = S("st", ""), area = S("area", ""), q = "", sortK = S("sortK", ""), sortDir = +S("sortDir", 1);
+const open = new Set(), shut = new Set(JSON.parse(S("shut", "[]")));   // groups start open; the owner closes the ones they skip
+const sel = (id, vals, label) => { const s = document.getElementById(id); [...new Set(vals)].sort().forEach(v => s.add(new Option(label(v), v))) };
+sel("f-status", TASKS.map(t => t.st), v => ST[v] || v);
+GROUPS.forEach(g => { const as = [...new Set(TASKS.filter(t => t.group === g).map(t => t.area))].sort(); if (!as.length) return;
+  const o = document.createElement("optgroup"); o.label = g; o.append(new Option("כל " + g, "@" + g), ...as.map(a => new Option(a, a)));
+  document.getElementById("f-area").append(o) });
+document.getElementById("f-status").value = st; document.getElementById("f-area").value = area;
+const strip = h => h.replace(/<[^>]+>/g, "");
+const hay = t => strip([t.id, t.title, t.done, t.notes, ...t.src, ...t.ups].join(" ")).toLowerCase();
+function render() {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean), filt = pri || st || area || q;
+  let ts = TASKS.filter(t => (!pri || t.pri === pri) && (!st || t.st === st) && (!area || t.area === area || area === "@" + t.group) &&
+    words.every(w => hay(t).includes(w)));
+  ts = [...ts].sort(sortK ? (a, b) => { const x = a[sortK], y = b[sortK];
+    return (typeof x === "number" ? x - y : strip(String(x)).localeCompare(strip(String(y)), "he")) * sortDir || a.i - b.i }
+    : (a, b) => a.pri.localeCompare(b.pri) || b.age - a.age);
+  const on = g => filt || !shut.has(g);
+  let h = GROUPS.map(g => [g, ts.filter(t => t.group === g)]).filter(([, l]) => l.length).map(([g, l]) => {
+    const bots = [...new Set(l.map(t => botOf(t.area)).filter(Boolean))];
+    return `<tr class="row group" data-g="${g}" tabindex="0" aria-expanded="${!!on(g)}"><td colspan="${NCOL}">${on(g) ? "▾" : "◂"} <b>${g}</b>
+      · ${l.length} משימות · הכי דחוף ${l.map(t => t.pri).sort()[0]} · הוותיקה ${Math.max(...l.map(t => t.age))} ימים
+      ${bots.length === 1 ? `· <span class="bot">@${bots[0]}</span>` : ""}</td></tr>` + (on(g) ? l.map(row).join("") : "") }).join("")
+    || `<tr><td colspan="${NCOL}" class="empty">אין משימות שמתאימות לסינון.</td></tr>`;
+  const as = ARCH.filter(a => words.every(w => hay(a).includes(w)) && (!area || a.area === area)), ao = q || open.has("ארכיון");
+  if (as.length) h += `<tr class="row group" data-g="ארכיון" tabindex="0" aria-expanded="${!!ao}"><td colspan="${NCOL}">${ao ? "▾" : "◂"} <b>ארכיון</b> · ${as.length} משימות סגורות</td></tr>` +
+    (ao ? as.map(a => `<tr><td class="small">${a.closed}</td><td colspan="3"><span class="title">${a.title}</span><span class="slug">${a.id}</span></td><td colspan="3" class="small">${a.reason}</td></tr>`).join("") : "");
+  document.getElementById("rows").innerHTML = h;
+  document.getElementById("count").textContent = `${ts.length} מתוך ${TASKS.length} משימות פתוחות`;
+  document.querySelectorAll(".bar button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.p === pri)));
+  document.querySelectorAll("th").forEach(x => x.setAttribute("aria-sort", x.dataset.k === sortK ? (sortDir > 0 ? "ascending" : "descending") : "none"));
+}
+function row(t) {
+  const ageC = t.age > 7 ? "b" : t.age > 2 ? "w" : "", dd = days(t.due);
+  const r = `<tr class="row task" data-id="${t.id}" tabindex="0" aria-expanded="${open.has(t.id)}" style="--pc:var(--${t.pri.toLowerCase()})">
+    <td>${t.pri}</td><td><span class="title">${t.title}</span><span class="slug">${t.id}</span></td>
+    <td><span class="chip ${t.st}">${ST[t.st] || t.st}</span></td><td class="age ${ageC}">${t.age >= 0 ? t.age + " ימים" : ""}</td>
+    <td class="small">${t.last}</td><td class="small${dd !== null && dd <= 1 ? " due-soon" : ""}">${t.due}</td><td class="small">${t.done}</td></tr>`;
+  if (!open.has(t.id)) return r;
+  return r + `<tr class="detail" data-for="${t.id}"><td colspan="${NCOL}">
+    <div class="acts"><select data-a="set" aria-label="עדיפות">${["P0", "P1", "P2", "P3"].map(p => `<option${p === t.pri ? " selected" : ""}>${p}</option>`).join("")}</select>
+      <button data-a="done">בוצע</button><button data-a="drop">לבטל</button><button data-a="re">הערה או שאלה</button>
+      <span class="ask" hidden><input aria-label="פירוט"><button data-a="go" aria-label="הוספה להודעה">✓</button><button data-a="no" aria-label="ביטול">✕</button></span></div>
+    ${t.notes ? `<h3>הערות</h3><div>${t.notes}</div>` : ""}
+    <h3>עדכונים אחרונים</h3>${t.ups.length ? `<ul>${t.ups.map(u => `<li>${u}</li>`).join("")}</ul>` : "<div>אין עדיין.</div>"}
+    ${t.src.length ? `<h3>מקור</h3><ul>${t.src.map(s => `<li>${s}</li>`).join("")}</ul>` : ""}
+    <h3>ממתין מאז</h3><div>${t.since || "—"}</div></td></tr>`;
+}
+// Actions: each adds one line to a message the owner copies and sends to the bot that owns the task's area.
+const dt = document.getElementById("dt"), dr = document.getElementById("draft"), db = document.getElementById("db"), msg = document.getElementById("msg");
+const ACT = { set: (id, v) => `${id}: לשנות עדיפות ל-${v}`, done: id => `${id}: בוצע`, drop: id => `${id}: לבטל`, re: id => `${id}:` };
+const ask = (acts, a, id, v) => { Object.assign(acts.dataset, { a, id, v: v || "" }); const s = acts.querySelector(".ask"); s.hidden = false;
+  const i = s.querySelector("input"); i.placeholder = a === "re" ? "מה לכתוב על המשימה" : "סיבה (לא חובה)"; i.focus() };
+function add(acts) { const { a, id, v } = acts.dataset, x = acts.querySelector("input").value.trim();
+  if (a === "re" && !x) return acts.querySelector("input").focus();
+  dt.value += ACT[a](id, v) + (x ? (a === "re" ? " " : " (") + x + (a === "re" ? "" : ")") : "") + "\n";
+  const b = botOf(id.split("/")[0]); if (b) { db.href = "https://t.me/" + b; db.textContent = "פתיחה ב-@" + b }
+  dr.classList.add("on"); msg.textContent = "נוסף להודעה למטה. העתיקו ושלחו בטלגרם."; render() }
+const rows = document.getElementById("rows");
+const flip = (s, k) => s.has(k) ? s.delete(k) : s.add(k);
+const toggle = tr => { if (!tr) return;
+  if (tr.dataset.g) { tr.dataset.g === "ארכיון" ? flip(open, "ארכיון") : (flip(shut, tr.dataset.g), W("shut", JSON.stringify([...shut]))) }
+  else flip(open, tr.dataset.id); render() };
+rows.onclick = e => { const b = e.target.closest("button[data-a]");
+  if (b) { const acts = b.closest(".acts"); return b.dataset.a === "go" ? add(acts) : b.dataset.a === "no" ? render() : ask(acts, b.dataset.a, b.closest("tr").dataset.for) }
+  if (!e.target.closest("a, select, input")) toggle(e.target.closest("tr.row")) };
+rows.onchange = e => e.target.matches("select[data-a]") && ask(e.target.closest(".acts"), "set", e.target.closest("tr").dataset.for, e.target.value);
+rows.onkeydown = e => { if (e.target.matches("input")) { if (e.key === "Enter") add(e.target.closest(".acts")); else if (e.key === "Escape") render(); return }
+  if (e.target.matches("tr.row") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(e.target) } };
+document.querySelectorAll(".bar button").forEach(b => b.onclick = () => { pri = b.dataset.p; W("pri", pri); render() });
+document.getElementById("f-status").onchange = e => { st = e.target.value; W("st", st); render() };
+document.getElementById("f-area").onchange = e => { area = e.target.value; W("area", area); render() };
+document.getElementById("q").oninput = e => { q = e.target.value; render() };
+document.querySelectorAll("th").forEach(x => x.onclick = () => {
+  sortDir = sortK === x.dataset.k ? -sortDir : (x.dataset.k === "age" ? -1 : 1); sortK = x.dataset.k; W("sortK", sortK); W("sortDir", sortDir); render() });
+document.getElementById("dc").onclick = () => { dt.select();
+  (navigator.clipboard?.writeText(dt.value) ?? Promise.reject()).then(() => msg.textContent = "הועתק.",
+    () => msg.textContent = document.execCommand("copy") ? "הועתק." : "ההעתקה נחסמה: סמנו את הטקסט והעתיקו ידנית.") };
+document.getElementById("dx").onclick = () => { dt.value = ""; dr.classList.remove("on"); msg.textContent = "" };
+// News: FYI lines from the watcher; ticked ones become "קראתי #id ..." for the main bot (any session acks an id it is given)
+const nw = document.getElementById("news");
+if (NEWS.length) { nw.hidden = false; nw.querySelector("summary").textContent = `לידיעה · ${NEWS.length} עדכונים`;
+  nw.querySelector("ul").innerHTML = NEWS.map(n => `<li><label><input type="checkbox" value="${n.id}"><span class="nid">#${n.id}</span><span>${n.text}</span></label></li>`).join("") }
+document.getElementById("ack").onclick = () => { const ids = [...nw.querySelectorAll("input:checked")].map(i => "#" + i.value);
+  if (!ids.length) { msg.textContent = "לא סומן אף עדכון."; return }
+  dt.value += "קראתי " + ids.join(" ") + "\n"; const b = botOf("-"); if (b) { db.href = "https://t.me/" + b; db.textContent = "פתיחה ב-@" + b }
+  dr.classList.add("on"); msg.textContent = "נוסף להודעה למטה. העתיקו ושלחו בטלגרם." };
+render();
+</script>

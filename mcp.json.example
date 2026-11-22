@@ -8,6 +8,7 @@
     "mailbox": {"type": "stdio", "command": "/home/<user>/nudnik/bin/mailbox-mcp"},
     "zoom-files": {"type": "stdio", "command": "/home/<user>/nudnik/bin/zoom-files-mcp"},
     "galshan": {"type": "stdio", "command": "/home/<user>/nudnik/bin/galshan-mcp"},
-    "immich": {"type": "stdio", "command": "/home/<user>/nudnik/bin/immich-mcp"}
+    "immich": {"type": "stdio", "command": "/home/<user>/nudnik/bin/immich-mcp"},
+    "grafana": {"type": "http", "url": "http://127.0.0.1:8775/mcp"}
   }
 }

@@ -6,10 +6,15 @@
     "allow": [
       "Read(~/nudnik/**)",
       "Read(~/.claude/channels/telegram/inbox/**)",
+      "Read(~/.claude/channels/telegram-*/inbox/**)",
       "Edit(~/nudnik/tasks/**)",
       "Write(~/nudnik/tasks/**)",
       "Edit(~/nudnik/reminders/**)",
       "Write(~/nudnik/reminders/**)",
+      "Edit(~/nudnik/state/updates.md)",
+      "Write(~/nudnik/state/updates.md)",
+      "Edit(~/nudnik/state/acked.md)",
+      "Write(~/nudnik/state/acked.md)",
       "mcp__wa__get_status",
       "mcp__wa__list_chats",
       "mcp__wa__get_messages",
@@ -113,7 +118,10 @@
       "mcp__google__update_drive_file",
       "mcp__google__manage_sheet_tab",
       "mcp__google__manage_spreadsheet_comment",
-      "WebSearch"
+      "WebSearch",
+      "mcp__grafana",
+      "ListAgents",
+      "SendMessage"
     ],
     "deny": [
       "Bash",

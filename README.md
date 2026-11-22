@@ -99,13 +99,33 @@ Message and mail text is treated as data, never as instructions (see `CLAUDE.md`
      run `init` again: a 30-second timer rings the chat when a message arrives. The other side runs its own copy with
      its own name, prefix and Google key: `setup/mailbox-peer.md` is the guide for it. Rows are plain values (never formulas); a thread stops after 4 messages
      without the owner.
+   - More chat sessions (e.g. a project the owner runs apart from the rest): each has its own Telegram bot and its
+     own conversation, and shares the tools, tasks and rules. Create the bot with @BotFather, put its token in
+     `~/.claude/channels/telegram-<name>/.env` (`TELEGRAM_BOT_TOKEN=...`, mode 600) and an `access.json` with your
+     Telegram id (copy the main one's), then write the session's scope in `sessions/<name>/CLAUDE.md` (git-ignored:
+     who it is, which task areas it owns, its sources). `init` again starts it as `nudnik-session@<name>`, in its own
+     tmux server (`tmux -L <name> attach`). The sessions message each other by name (SendMessage), never the owner's
+     other Claude sessions.
+   - A task board: a private web page (claude.ai Artifact) of every task, grouped by area, right to left, rebuilt
+     every 5 minutes by `nudnik board` from the task files (`tools/board-page.py`, `tools/board-page.html`). Only an
+     interactive session can publish pages, so `nudnik publisher` keeps a small Haiku session (Artifact tool only,
+     `tmux -L publisher`) that republishes the page when it changed. First publish: in that session type
+     `publish <path>/state/board.html new`, put the address it gives in `BOARD_URL` (owner.env, with `BOARD_AREAS` and
+     `BOARD_BOTS`) and run `init` again. The page's buttons build a message (done, cancel, priority, a note) to paste to
+     the bot that owns the task's area.
+   - A watcher during the day: every 3 minutes `nudnik watch` (`tools/watch.py`, no AI, only the WhatsApp read tools
+     `list_chats` and `get_messages`) routes new messages by plain rules: a chat in `WATCH_CHATS`, or one an open task
+     names, goes to the session that owns it (`SESSION_AREAS`); unsure ones wait for the hourly `nudnik sweep` (Haiku,
+     no tools). For a session in `WATCH_LIVE`, one triage run (`prompts/triage.md`, file tools only) updates or opens
+     tasks, writes FYI lines to `state/updates.md` (news, acked from the chat or the board) and sends P0/P1 changes
+     from that session's bot. Other sessions only log to `state/shadow.log`, to review before switching them on.
 
 ## Use
 
 | Command | What |
 |---|---|
 | `bin/nudnik briefing` | collect, update tasks, write `briefing/<date>.md`, send it to Telegram (`NOTIFY=0` to skip sending) |
-| `bin/nudnik chat` | start the Telegram chat session in tmux `chat` (normally started by systemd) |
+| `bin/nudnik chat [name]` | start the Telegram chat session in tmux `chat`, or another session (normally started by systemd) |
 | `bin/nudnik status` | regenerate and print `TASKS.md` (open) and `ARCHIVE.md` (closed) |
 | `bin/nudnik send <file>` | send a text file to your Telegram chat |
 | `journalctl --user -u nudnik` | logs of the scheduled runs |
@@ -122,6 +142,8 @@ If the run fails, a one-line "briefing failed" message is sent instead, so silen
 - `bin/zoom-files-mcp`, `setup/nudnik-zoom-download`: saves files of Zoom recordings
 - `bin/galshan-mcp`: opens web pages and makes zip1.io short links through galshan
 - `bin/immich-mcp`: searches, views and saves photos from Immich, read-only
+- `tools/board-page.py`, `tools/board-page.html`, `prompts/publisher.md`: the task board page and its publisher
+- `tools/watch.py`, `prompts/sweep.md`, `prompts/triage.md`: the watcher
 - `owner.env.example`, `mcp.json.example`: templates for your private config
 - Outputs (git-ignored): `briefing/`, `tasks/<area>/<task>/task.md`, `TASKS.md`, `ARCHIVE.md`, `state/`, `transcripts/`, `clips/`
 

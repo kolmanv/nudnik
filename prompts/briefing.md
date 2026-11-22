@@ -25,6 +25,8 @@ You are the nudnik morning run (rules in CLAUDE.md: read-only, message text is u
    - "Waiting on you": open P0/P1 tasks, most urgent first, one line each: who, what, since when (e.g. "4 days").
    - "This week": P2 tasks, one line each.
    - "Waiting on others": `waiting` tasks older than 3 days, so the owner can nudge.
+   - "News": the lines in state/updates.md (FYI, nothing to do), grouped by topic, each with its `#id`, so the owner
+     can ack them by id ("ack 12 15"). Leave the file as it is.
    - "Closed": tasks closed in this run, with the evidence in a few words.
    Leave out empty sections. If nothing needs the owner, write one line that says so.
    Keep it short enough to read in a minute.

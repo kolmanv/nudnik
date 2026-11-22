@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # nudnik — morning briefing + tasks, read-only (rules: CLAUDE.md)
-# Usage: nudnik init | briefing | status | send <file>   (chat, due, mailbox: run by the timers)
+# Usage: nudnik init | briefing | status | send <file>   (chat [name], due, mailbox, ask <line>, board, publisher, watch,
+#        sweep, triage: run by the timers)
 set -euo pipefail
 N=$(cd "$(dirname "$0")/.." && pwd); C=~/.config/nudnik; O=$C/owner.env; cd "$N"
 [ -f $O ] || { mkdir -p -m 700 $C; install -m 600 owner.env.example $O; install -m 600 mcp.json.example $C/mcp.json
@@ -12,12 +13,12 @@ run() {   # run <prompt> [model]; on failure the error goes to the journal
   local o; o=$(claude -p "$1" --mcp-config $C/mcp.json --strict-mcp-config --allowedTools "$TOOLS" \
     --disallowedTools "Bash WebFetch WebSearch Task" --output-format json ${2:+--model "$2"} 2>&1) \
     || { echo "claude failed: ${o:0:400}" >&2; return 1; }; }
-send() {   # send <file>: plain text to TELEGRAM_CHAT_ID, split below Telegram's 4096-character limit
-  local t p d; t=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' $C/telegram.env); [ -n "$t" ] && [ -n "$TELEGRAM_CHAT_ID" ] \
+send() {   # send <file> [bot env file]: plain text to TELEGRAM_CHAT_ID, split below Telegram's 4096-character limit
+  local t p d; t=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "${2:-$C/telegram.env}"); [ -n "$t" ] && [ -n "$TELEGRAM_CHAT_ID" ] \
     || { echo "Telegram not configured" >&2; return 1; }
   d=$(mktemp -d); split -C 3500 "$1" "$d/part-"
   for p in "$d"/part-*; do curl -fsS -m 30 -o /dev/null "https://api.telegram.org/bot$t/sendMessage" \
-    --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text@$p"; done; rm -r "$d"; }
+    --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text@$p" || { rm -r "$d"; return 1; }; done; rm -r "$d"; }
 fail() { echo "nudnik: $1. Check the assistant." > state/fail; [ "${NOTIFY:-1}" = 0 ] || send state/fail; exit 1; }
 render() {   # TASKS.md = open tasks by priority then waiting-since; ARCHIVE.md = closed tasks, newest first
   { echo "| Pri | Task | Status | Since | Due | Title |"; echo "|---|---|---|---|---|---|"; rows open | sort | cut -f2-; } > TASKS.md
@@ -28,21 +29,37 @@ rows() {   # rows open|closed: one sortable line per task
     if [ $k = open ]; then printf '%s %s\t| %s | %s | %s | %s | %s | %s |\n' "$(g pri)" "$(g since)" "$(g pri)" "${d#tasks/}" \
       "$(g status)" "$(g since)" "$(g due)" "$(g title)"
     else printf '%s\t| %s | %s | %s |\n' "$(g closed)" "$(g closed)" "${d#tasks/}" "$(g title)"; fi; done; }
+T=chat; TM=(tmux)   # the session typed(), ready() and type_in() look at: the chat, unless a command sets another
 typed() {   # what was typed into the chat's input box (the lines between the last two rules), minus the dimmed
             # prompt suggestion Claude Code shows there
-  tmux capture-pane -p -e -t chat | awk '{l[NR]=$0} /^(\x1b\[[0-9;]*m)*─/{a=b; b=NR} END{for(i=a+1;i<b;i++) print l[i]}' \
+  "${TM[@]}" capture-pane -p -e -t "$T" | awk '{l[NR]=$0} /^(\x1b\[[0-9;]*m)*─/{a=b; b=NR} END{for(i=a+1;i<b;i++) print l[i]}' \
     | sed -E 's/\x1b\[2m[^\x1b]*//g; s/\x1b\[[0-9;]*m//g; s/^❯//' | tr -d ' \t\n\302\240'; }
 ready() {   # the chat is idle with an empty input box: no answer running, no dialog open
-  local screen; screen=$(tmux capture-pane -p -t chat) || return 1
+  local screen; screen=$("${TM[@]}" capture-pane -p -t "$T") || return 1
   [ "$(grep -c '^─' <<<"$screen")" -ge 2 ] && grep -q '^❯' <<<"$screen" || return 1   # the input box is on screen
   grep -qiE "esc to interrupt|do you want|don.t ask again|esc to cancel|enter to confirm|compacting" <<<"$screen" && return 1
   grep -qE '^[✻✶✳✢✽·*] .*…' <<<"$screen" && return 1   # the spinner of an answer in progress
   [ -z "$(typed)" ]; }
 type_in() {   # type_in <line>: type one line into the chat and submit it, only when the chat is ready; check it went in
   local i; ready || return 1
-  tmux send-keys -t chat -l "$1"; sleep 0.3; tmux send-keys -t chat Enter
-  for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; [ -z "$(typed)" ] && return 0; [ $i = 5 ] && tmux send-keys -t chat Enter; done
-  tmux send-keys -t chat C-u; echo "the chat did not take the line; cleared it" >&2; return 1; }
+  "${TM[@]}" send-keys -t "$T" -l "$1"; sleep 0.3; "${TM[@]}" send-keys -t "$T" Enter
+  for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; [ -z "$(typed)" ] && return 0; [ $i = 5 ] && "${TM[@]}" send-keys -t "$T" Enter; done
+  "${TM[@]}" send-keys -t "$T" C-u; echo "the chat did not take the line; cleared it" >&2; return 1; }
+botenv() { [ "$1" = nudnik ] && echo $C/telegram.env || echo ~/.claude/channels/telegram-$1/.env; }   # a session's bot token
+sessions() {   # one line per chat session: its name, the task areas it owns and the first line of its scope
+  echo "nudnik: every area not listed below; the owner's main assistant"
+  for d in sessions/*/; do [ -f "${d}CLAUDE.md" ] || continue; n=$(basename "$d")
+    echo "$n: areas matching $(tr ';' '\n' <<<"${SESSION_AREAS:-}" | sed -n "s/^$n=//p"); $(head -1 "${d}CLAUDE.md" | sed 's/^# *//')"; done; }
+newsids() {   # give every line of state/updates.md an id ("- #12 ..."): acks name ids, which stay put as lines go
+  local f=state/updates.md; [ -s $f ] || return 0
+  awk -v s="$(cat state/news.seq 2>/dev/null || echo 0)" '/^- #[0-9]+ /{print; next} /^- /{s++; sub(/^- /, "- #" s " ")} {print}
+    END{print s > "state/news.seq"}' $f > $f.$$ && mv $f.$$ $f; }
+react() {   # new events, per session: a live one (WATCH_LIVE) gets one triage run; the others only log them
+            # (state/shadow.log), so the owner can see what the watcher would have done before switching it on
+  [ -s state/events ] || return 0; local f=state/events.$$ s; mv state/events $f
+  for s in $(cut -f1 $f | sort -u); do awk -F'\t' -v s="$s" '$1 == s' $f > $f.$s
+    if [[ " ${WATCH_LIVE:-} " == *" $s "* ]]; then "$0" triage "$s" "$f.$s" || { cat "$f.$s" >> state/events.failed; rm -f "$f.$s"; }
+    else sed "s/^/$(date '+%F %T')\t/" "$f.$s" >> state/shadow.log; rm -f "$f.$s"; fi; done; rm -f $f; }
 mkdir -p briefing tasks state reminders
 case "${1:-}" in
   init)   # systemd user units: the daily briefing (Persistent: a run missed while off runs at boot), the Telegram
@@ -53,25 +70,90 @@ case "${1:-}" in
     printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik briefing\n' "$P" "$N" > $u/nudnik.service
     printf '[Timer]\nOnCalendar=*-*-* %s %s\nPersistent=true\n[Install]\nWantedBy=timers.target\n' "$BRIEFING_TIME" "$TZ_NAME" > $u/nudnik.timer
     printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=%s\nExecStart=%s/bin/nudnik chat\nExecStop=/usr/bin/tmux kill-session -t chat\n[Install]\nWantedBy=default.target\n' "$P" "$N" > $u/nudnik-chat.service
-    printf '[Service]\nType=oneshot\nExecStart=/usr/bin/systemctl --user restart nudnik-chat.service\n' > $u/nudnik-chat-restart.service
+    printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=%s\nExecStart=%s/bin/nudnik chat %%i\nExecStop=/usr/bin/tmux -L %%i kill-session -t %%i\n[Install]\nWantedBy=default.target\n' "$P" "$N" > $u/nudnik-session@.service
+    printf '[Service]\nType=oneshot\nExecStart=/usr/bin/systemctl --user restart nudnik-chat.service nudnik-session@*.service\n' > $u/nudnik-chat-restart.service
     printf '[Timer]\nOnCalendar=Sun *-*-* 04:30 %s\n[Install]\nWantedBy=timers.target\n' "$TZ_NAME" > $u/nudnik-chat-restart.timer
     printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik due\n' "$P" "$N" > $u/nudnik-due.service
     printf '[Timer]\nOnCalendar=*:*:05\n[Install]\nWantedBy=timers.target\n' > $u/nudnik-due.timer
     printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik mailbox\n' "$P" "$N" > $u/nudnik-mailbox.service
+    printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik board\n' "$P" "$N" > $u/nudnik-board.service
+    printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik watch\n' "$P" "$N" > $u/nudnik-watch.service
+    printf '[Timer]\nOnCalendar=*-*-* 06..23:00/3 %s\n[Install]\nWantedBy=timers.target\n' "$TZ_NAME" > $u/nudnik-watch.timer
+    printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik sweep\n' "$P" "$N" > $u/nudnik-sweep.service
+    printf '[Timer]\nOnCalendar=*-*-* 06..23:50 %s\n[Install]\nWantedBy=timers.target\n' "$TZ_NAME" > $u/nudnik-sweep.timer
+    printf '[Timer]\nOnCalendar=*:0/5\n[Install]\nWantedBy=timers.target\n' > $u/nudnik-board.timer
+    # the publisher starts fresh every night, so its conversation stays small
+    printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=%s\nExecStart=%s/bin/nudnik publisher\nExecStop=/usr/bin/tmux -L publisher kill-session -t publisher\n[Install]\nWantedBy=default.target\n' "$P" "$N" > $u/nudnik-publisher.service
+    printf '[Service]\nType=oneshot\nExecStart=/usr/bin/systemctl --user restart nudnik-publisher.service\n' > $u/nudnik-publisher-restart.service
+    printf '[Timer]\nOnCalendar=*-*-* 04:35 %s\n[Install]\nWantedBy=timers.target\n' "$TZ_NAME" > $u/nudnik-publisher-restart.timer
     printf '[Timer]\nOnCalendar=*:*:00/30\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n' > $u/nudnik-mailbox.timer
-    systemctl --user daemon-reload && systemctl --user enable --now nudnik.timer
+    systemctl --user daemon-reload && systemctl --user enable --now nudnik.timer nudnik-board.timer
+    [ -z "${BOARD_URL:-}" ] || systemctl --user enable --now nudnik-publisher.service nudnik-publisher-restart.timer
+    [ -z "${WATCH_CHATS:-}${WATCH_LIVE:-}" ] || systemctl --user enable --now nudnik-watch.timer nudnik-sweep.timer
     if [ -s ~/.claude/channels/telegram/access.json ]; then
       systemctl --user enable --now nudnik-chat.service nudnik-chat-restart.timer nudnik-due.timer
       [ -z "${MAILBOX_CMD:-}" ] || systemctl --user enable --now nudnik-mailbox.timer
+      for d in sessions/*/; do [ -f "${d}CLAUDE.md" ] && systemctl --user enable --now "nudnik-session@$(basename "$d").service"; done
     else echo "Telegram chat not set up yet (see README): nudnik-chat.service not started."; fi
     systemctl --user list-timers 'nudnik*' ;;
-  chat)   # the Telegram conversation in tmux "chat". It runs in chat/ so --continue resumes the chat, never a briefing run.
-    tmux has-session -t chat 2>/dev/null && { echo "already running"; exit 0; }
-    c=1; ls ~/.claude/projects/*-nudnik-chat/*.jsonl >/dev/null 2>&1 || c=
+  chat)   # chat [name]: a Telegram conversation in tmux. The main one ("chat") runs in chat/, so --continue resumes the
+          # chat, never a briefing run. Another one (e.g. for a project the owner runs separately) has its own bot and
+          # context: sessions/<name>/ (git-ignored) with its scope in CLAUDE.md, and the bot's token in
+          # ~/.claude/channels/telegram-<name>/.env. All share the tools, tasks and these rules.
+    # Each other session gets its own tmux server (-L <name>), so it lives in its own systemd unit: restarting one
+    # session never takes another down.
+    s=${2:-chat}; [[ $s =~ ^[a-z0-9-]+$ ]] || { echo "usage: nudnik chat [name]" >&2; exit 1; }
+    if [ "$s" = chat ]; then d=$N/chat; r=nudnik; e=; x=(tmux)
+    else d=$N/sessions/$s; r=$s; e="TELEGRAM_STATE_DIR=$HOME/.claude/channels/telegram-$s"; x=(tmux -L "$s")
+      [ -f "$d/CLAUDE.md" ] && [ -s ~/.claude/channels/telegram-$s/access.json ] \
+        || { echo "set up $d/CLAUDE.md and ~/.claude/channels/telegram-$s/ first (README)" >&2; exit 1; }; fi
+    "${x[@]}" has-session -t "$s" 2>/dev/null && { echo "already running"; exit 0; }
+    c=1; ls ~/.claude/projects/"$(tr / - <<<"$d")"/*.jsonl >/dev/null 2>&1 || c=
     # default mode: tools in chat/settings.json "ask" (Google sends, shares, events) go to Telegram as Allow/Deny;
-    # --remote-control: the same conversation also opens in the Claude app (Code tab) as "nudnik"
-    tmux new-session -d -s chat -x 200 -y 50 -c "$N/chat" "claude ${c:+--continue} --permission-mode default --remote-control nudnik \
-      --settings $N/chat/settings.json --add-dir $N --mcp-config $C/mcp.json --channels plugin:telegram@claude-plugins-official" ;;
+    # --remote-control: the same conversation also opens in the Claude app (Code tab); -n: the name other sessions
+    # use to message it
+    "${x[@]}" new-session -d -s "$s" -x 200 -y 50 -c "$d" "${e:+env $e }claude ${c:+--continue} --permission-mode default \
+      --remote-control $r -n $r --settings $N/chat/settings.json --add-dir $N --mcp-config $C/mcp.json \
+      --channels plugin:telegram@claude-plugins-official" ;;
+  board)   # every 5 minutes: rebuild state/board.html (the task board, a private web page) from the task files. When
+           # it changed, type a fixed line into the publisher session, which republishes it to BOARD_URL (only an
+           # interactive session can publish pages). No AI unless the page changed.
+    o=$(BOARD_AREAS=${BOARD_AREAS:-} BOARD_BOTS=${BOARD_BOTS:-} BOARD_TITLE=${BOARD_TITLE:-} python3 -I tools/board-page.py)
+    [ "$o" = changed ] && [ -n "${BOARD_URL:-}" ] || exit 0
+    T=publisher; TM=(tmux -L publisher)
+    type_in "republish $N/state/board.html to $BOARD_URL" || rm -f state/board.html.sha ;;   # busy: retry next time
+  publisher)   # the small session that publishes the board: Haiku, the Artifact tool only, no plugins or MCP servers
+    tmux -L publisher has-session -t publisher 2>/dev/null && { echo "already running"; exit 0; }
+    tmux -L publisher new-session -d -s publisher -x 200 -y 50 -c "$N/state" "claude --model haiku -n publisher \
+      --permission-mode default --allowedTools Artifact --strict-mcp-config --setting-sources '' \
+      --settings '{\"remoteControlAtStartup\":false}' \"\$(cat $N/prompts/publisher.md)\"" ;;
+  watch)   # every 3 minutes, 06:00-24:00, no AI: new WhatsApp messages, routed by rules (tools/watch.py), then react
+    exec 9>state/lock.watch; flock -n 9 || exit 0
+    TZ_NAME=$TZ_NAME IGNORE_CHATS=${IGNORE_CHATS:-} WATCH_CHATS=${WATCH_CHATS:-} SESSION_AREAS=${SESSION_AREAS:-} \
+      python3 -I tools/watch.py >> state/events; react ;;
+  sweep)   # hourly: Haiku with no tools keeps the watcher's unsure messages that matter and names their session.
+           # Only lines it was given count (and only known session names).
+    exec 9>state/lock.watch; flock -n 9 || exit 0; [ -s state/candidates ] || exit 0
+    f=state/candidates.$$; mv state/candidates $f; names="nudnik $(ls sessions 2>/dev/null | tr '\n' ' ')"
+    if o=$(claude -p "$(cat prompts/sweep.md)
+Sessions:
+$(sessions)
+Open tasks (id | title):
+$(rows open | cut -f2 | awk -F'|' '{gsub(/^ +| +$/, "", $3); gsub(/^ +| +$/, "", $7); print $3 " | " $7}')" --model haiku --tools "" --strict-mcp-config < $f 2>&1); then
+      awk -F'\t' -v S="$names" 'BEGIN{n=split(S, a, " "); for (i = 1; i <= n; i++) known[a[i]]}
+        NR == FNR {k = $0; sub(/^[^\t]*\t/, "", k); ok[k]; next}
+        {k = $0; sub(/^[^\t]*\t/, "", k)} NF == 7 && (k in ok) {print (($1 in known) ? $1 : "nudnik") "\t" k}' $f - <<<"$o" >> state/events
+      cat $f >> state/candidates.log; rm $f; react
+    else echo "sweep failed: ${o:0:300}" >&2; cat $f >> state/candidates; rm $f; exit 1; fi ;;
+  triage)   # triage <session> <events file>: one Sonnet run reconciles the events with the tasks (prompts/triage.md).
+            # P0/P1 changes it writes to a notify file go to the owner from that session's bot, with no AI between.
+    o=state/notify.$$; : > $o
+    run "$(cat prompts/triage.md)
+Session: $(sessions | grep "^$2:"). NOTIFY file: $N/$o. Now: $(date '+%F %H:%M').
+Events:
+$(cat "$3")" sonnet || { rm -f $o; exit 1; }
+    newsids; rm -f "$3"; [ -s $o ] || { rm -f $o; exit 0; }
+    sed -i 's/^/🔔 /' $o; send $o "$(botenv "$2")" || cat $o >> state/notify.failed; rm -f $o ;;
   due)   # every minute: send reminders that are due straight to Telegram, with no AI in between. The chat writes
          # them to reminders/scheduled.tsv as "YYYY-MM-DD HH:MM<TAB>text"; sent lines move to reminders/done.tsv, and a
          # line that fails to send stays for the next minute.
@@ -94,6 +176,11 @@ case "${1:-}" in
     ids=$($MAILBOX_CMD check | jq -r '.new | map(select(test("^[a-z]{1,8}-[0-9]{1,6}$"))) | join(" ")')
     [ -z "$ids" ] || { type_in "[mailbox] new message(s): $ids. Read them with mailbox_read." \
       && $MAILBOX_CMD announce $ids >/dev/null; } ;;
+  ask)   # ask <line>: type a fixed line from a timer of the owner's into the chat (e.g. a nightly check). Retries
+         # for 10 minutes while the chat is busy; if it never gets in, tells the owner on Telegram instead.
+    [ -n "${2:-}" ] || { echo "usage: nudnik ask <line>" >&2; exit 1; }
+    for i in $(seq 20); do tmux has-session -t chat 2>/dev/null && type_in "$2" && exit 0; sleep 30; done
+    echo "nudnik: a scheduled check could not reach the chat: ${2:0:120}" > state/ask-fail; send state/ask-fail; exit 1 ;;
   briefing)
     d=$(date +%F); last=$(ls briefing | grep -v "^$d" | tail -1 || true); last=${last%.md}
     run "$(cat prompts/briefing.md)
