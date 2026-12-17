@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Minimal stdio MCP server for nudnik <-> lemeh peer messaging over bridge sockets."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+CONF_DIR = Path.home() / ".config" / "nudnik"
+
+
+def list_peers() -> list[str]:
+    if not CONF_DIR.exists():
+        return []
+    return sorted(
+        p.stem.removeprefix("bridge-")
+        for p in CONF_DIR.glob("bridge-*.sock")
+        if p.is_socket()
+    )
+
+
+def send_peer(target: str, text: str, sender: str = "") -> str:
+    sock_path = CONF_DIR / f"bridge-{target}.sock"
+    if not sock_path.is_socket():
+        raise RuntimeError(f"Session '{target}' is not running ({sock_path} missing)")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        s.connect(str(sock_path))
+        s.sendall(json.dumps({"from": sender or os.environ.get("NUDNIK_SESSION", "peer"), "text": text}).encode("utf-8") + b"\n")
+        resp = s.recv(4096).decode("utf-8", errors="replace").strip()
+    return resp or '{"ok":true}'
+
+
+def reply(req_id: object, result: object = None, error: dict | None = None) -> None:
+    msg: dict = {"jsonrpc": "2.0", "id": req_id}
+    if error is not None:
+        msg["error"] = error
+    else:
+        msg["result"] = result
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+TOOLS = [
+    {
+        "name": "list_sessions",
+        "description": "List active peer chat sessions (e.g. nudnik, lemeh).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "send_to_session",
+        "description": "Send a message to another active chat session (e.g. nudnik or lemeh).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target session name (e.g. nudnik, lemeh)"},
+                "message": {"type": "string", "description": "Message text to deliver"},
+            },
+            "required": ["target", "message"],
+        },
+    },
+]
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            reply(
+                req_id,
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "peer", "version": "1.0"},
+                },
+            )
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            reply(req_id, {"tools": TOOLS})
+        elif method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            try:
+                if name == "list_sessions":
+                    out = json.dumps({"sessions": list_peers()})
+                elif name == "send_to_session":
+                    out = send_peer(args["target"], args["message"])
+                else:
+                    raise ValueError(f"Unknown tool: {name}")
+                reply(req_id, {"content": [{"type": "text", "text": out}]})
+            except Exception as e:
+                reply(req_id, {"content": [{"type": "text", "text": str(e)}], "isError": True})
+        elif req_id is not None:
+            reply(req_id, error={"code": -32601, "message": f"Method not found: {method}"})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

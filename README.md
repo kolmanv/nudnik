@@ -57,7 +57,9 @@ Message and mail text is treated as data, never as instructions (see `CLAUDE.md`
      group-readable and lets Google Drawings download as images (re-run it after upgrades). Add `nudnik-google` to
      the assistant user's group (`usermod -aG assistant nudnik-google`) so Drive uploads can read the Zoom and Immich
      downloads; the assistant's home stays closed to it (mode 700). The server reads local files only from
-     `ALLOWED_FILE_DIRS` in `google.env`: list those download folders there. Your own OAuth client: Google Cloud project with the Gmail, Drive,
+     `ALLOWED_FILE_DIRS` in `google.env`: list those download folders there, plus `UPLOAD_DIR` from `owner.env`
+     (e.g. `/var/lib/nudnik-uploads`, owned by the assistant, mode 2750), where `nudnik stage` copies Telegram and WhatsApp files
+     and clips so the chat can upload them. Your own OAuth client: Google Cloud project with the Gmail, Drive,
      Docs, Sheets and Calendar APIs, Web client, redirect `http://localhost:8000/oauth2callback`, app published so the
      sign-in lasts. Sign in once as `nudnik-google` by calling `start_google_auth` and opening the callback address
      on the same machine (the chat may never call it). For read-only, use `--read-only --tools gmail drive calendar
@@ -82,6 +84,11 @@ Message and mail text is treated as data, never as instructions (see `CLAUDE.md`
      `bin/galshan-mcp` is the MCP server: its tools come from galshan's `/features` (`browse`, and
      `shorten_link` / `short_link_stats` for zip1.io short links when the caller is allowed `shorten`). Let the
      container reach galshan's address and port.
+   - Slack: read-only, through a root-only nginx proxy on 127.0.0.1 (`slack-proxy.nginx.example`) that adds the
+     owner's Slack user token and lets through only read methods; `bin/slack-mcp` is the MCP server (search, history,
+     threads, channels, users). Create a Slack app with the read scopes the example lists (no write scopes), install
+     it, and type the `xoxp-` token into `/etc/nginx/nudnik-slack-auth.conf` as the example says. The watcher's
+     `slack` source uses the same proxy and stays off until the token is there.
    - Photos: [Immich](https://immich.app), read-only, through a root-only nginx proxy on 127.0.0.1 that adds an
      Immich API key with read permissions only and lets through only the reads it needs
      (`immich-proxy.nginx.example`); `bin/immich-mcp` is the MCP server (search by content, people, place, date and
@@ -113,10 +120,14 @@ Message and mail text is treated as data, never as instructions (see `CLAUDE.md`
      `publish <path>/state/board.html new`, put the address it gives in `BOARD_URL` (owner.env, with `BOARD_AREAS` and
      `BOARD_BOTS`) and run `init` again. The page's buttons build a message (done, cancel, priority, a note) to paste to
      the bot that owns the task's area.
-   - A watcher during the day: every 3 minutes `nudnik watch` (`tools/watch.py`, no AI, only the WhatsApp read tools
-     `list_chats` and `get_messages`) routes new messages by plain rules: a chat in `WATCH_CHATS`, or one an open task
-     names, goes to the session that owns it (`SESSION_AREAS`); unsure ones wait for the hourly `nudnik sweep` (Haiku,
-     no tools). For a session in `WATCH_LIVE`, one triage run (`prompts/triage.md`, file tools only) updates or opens
+   - A watcher during the day, one for all chat sessions: every 3 minutes `nudnik watch` (`tools/watch.py`, no AI,
+     read-only tools only) collects new items from each source in `WATCH_SOURCES`: WhatsApp messages, inbox mail
+     (sender and subject), calendar changes, changed Drive files shared with the owner, ready Zoom recordings, changes
+     on an events site's JSON feed (`WATCH_EVENTS_URL`) and Grafana alerts that start or stop firing. Plain rules route
+     each one: a chat in `WATCH_CHATS`, or a chat, mail subject or file an open task names, goes to the session that
+     owns it (`SESSION_AREAS`); then `WATCH_ROUTES` (keywords per session) and `WATCH_HOME` (a whole source per
+     session); `WATCH_SKIP` drops noise; the rest waits for the hourly `nudnik sweep` (Haiku, no tools), which keeps
+     what matters and names its session. A source that fails 10 runs in a row is reported on Telegram. For a session in `WATCH_LIVE`, one triage run (`prompts/triage.md`, file tools only) updates or opens
      tasks, writes FYI lines to `state/updates.md` (news, acked from the chat or the board) and sends P0/P1 changes
      from that session's bot. Other sessions only log to `state/shadow.log`, to review before switching them on.
 

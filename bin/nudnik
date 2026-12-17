@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # nudnik — morning briefing + tasks, read-only (rules: CLAUDE.md)
 # Usage: nudnik init | briefing | status | send <file>   (chat [name], due, mailbox, ask <line>, board, publisher, watch,
-#        sweep, triage: run by the timers)
+#        sweep, triage, stage: run by the timers)
 set -euo pipefail
 N=$(cd "$(dirname "$0")/.." && pwd); C=~/.config/nudnik; O=$C/owner.env; cd "$N"
 [ -f $O ] || { mkdir -p -m 700 $C; install -m 600 owner.env.example $O; install -m 600 mcp.json.example $C/mcp.json
@@ -13,6 +13,37 @@ run() {   # run <prompt> [model]; on failure the error goes to the journal
   local o; o=$(claude -p "$1" --mcp-config $C/mcp.json --strict-mcp-config --allowedTools "$TOOLS" \
     --disallowedTools "Bash WebFetch WebSearch Task" --output-format json ${2:+--model "$2"} 2>&1) \
     || { echo "claude failed: ${o:0:400}" >&2; return 1; }; }
+# Antigravity CLI (agy) runs the jobs named in AGY_JOBS; Claude only when agy fails. A one-shot agy run would run
+# commands and read or write files unasked: strict refuses every tool it can't ask about, the deny rules back that up.
+AGY=${AGY:-$HOME/.local/bin/agy}
+AGY_SEALED='{"toolPermission":"strict","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","mcp(*)"]}}'
+agy_job() { [[ " ${AGY_JOBS:-} " == *" $1 "* ]] && [ -x "$AGY" ]; }
+agy_sealed() {   # agy_sealed <prompt>: the answer text, run in an empty folder with no tools at all
+  local d j; d=$(mktemp -d); j=$(cd "$d" && GEMINI_FORCE_FILE_STORAGE=true timeout 300 "$AGY" -p "$1" \
+    --model "${AGY_MODEL:-gemini-4-neon-low}" --output-format json --settings "$AGY_SEALED" 2>/dev/null); rm -rf "$d"
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"] == "SUCCESS"; print(d["response"], end="")' "$j"; }
+agy_run() {   # agy_run <prompt> [model]: run a scheduled job with only TOOLS + repo file access
+  local s j
+  s=$(N="$N" TOOLS="$TOOLS" python3 -c '
+import json, os
+n = os.environ["N"]
+allow = [
+    f"read_file({n}/**)",
+    f"write_file({n}/tasks/**)",
+    f"write_file({n}/briefing/**)",
+    f"write_file({n}/state/**)",
+]
+for t in os.environ["TOOLS"].split():
+    if t.startswith("mcp__"):
+        parts = t[5:].split("__", 1)
+        if len(parts) == 2:
+            allow.append(f"mcp({parts[0]}/{parts[1]})")
+print(json.dumps({"toolPermission": "request-review", "permissions": {"allow": allow, "deny": ["command(*)"]}}))
+')
+  j=$(GEMINI_FORCE_FILE_STORAGE=true timeout 600 "$AGY" -p "$1" --model "${2:-${AGY_MODEL:-gemini-4-neon-low}}" \
+    --output-format json --settings "$s" 2>&1) || { echo "agy failed: ${j:0:400}" >&2; return 1; }
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"] == "SUCCESS"' "$j" \
+    || { echo "agy failed: ${j:0:400}" >&2; return 1; }; }
 send() {   # send <file> [bot env file]: plain text to TELEGRAM_CHAT_ID, split below Telegram's 4096-character limit
   local t p d; t=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "${2:-$C/telegram.env}"); [ -n "$t" ] && [ -n "$TELEGRAM_CHAT_ID" ] \
     || { echo "Telegram not configured" >&2; return 1; }
@@ -35,13 +66,36 @@ typed() {   # what was typed into the chat's input box (the lines between the la
   "${TM[@]}" capture-pane -p -e -t "$T" | awk '{l[NR]=$0} /^(\x1b\[[0-9;]*m)*─/{a=b; b=NR} END{for(i=a+1;i<b;i++) print l[i]}' \
     | sed -E 's/\x1b\[2m[^\x1b]*//g; s/\x1b\[[0-9;]*m//g; s/^❯//' | tr -d ' \t\n\302\240'; }
 ready() {   # the chat is idle with an empty input box: no answer running, no dialog open
-  local screen; screen=$("${TM[@]}" capture-pane -p -t "$T") || return 1
+  local screen; screen=$("${TM[@]}" capture-pane -p -t "$T" | sed 's/ *│.*//') || return 1   # drop a side panel (/diff)
   [ "$(grep -c '^─' <<<"$screen")" -ge 2 ] && grep -q '^❯' <<<"$screen" || return 1   # the input box is on screen
-  grep -qiE "esc to interrupt|do you want|don.t ask again|esc to cancel|enter to confirm|compacting" <<<"$screen" && return 1
+  grep -qiE "esc to interrupt|compacting" <<<"$screen" && return 1
+  tail -15 <<<"$screen" | grep -qiE "do you want|don.t ask again|esc to cancel|enter to confirm" && return 1   # a dialog
   grep -qE '^[✻✶✳✢✽·*] .*…' <<<"$screen" && return 1   # the spinner of an answer in progress
   [ -z "$(typed)" ]; }
-type_in() {   # type_in <line>: type one line into the chat and submit it, only when the chat is ready; check it went in
-  local i; ready || return 1
+dialog() {   # the question of a permission dialog open in the chat, if any
+  "${TM[@]}" capture-pane -p -t "$T" 2>/dev/null | sed 's/ *│.*//' | tail -15 | grep -iE "do you want|don.t ask again" \
+    | head -1 | sed 's/^ *//' | cut -c1-150; }
+watchdog() {   # tell the owner once when a chat session has sat on a permission dialog for 15 minutes: while one is
+               # open nothing can type into that chat, so its timers and notices fail
+  local s n q f
+  for s in chat $(cd sessions 2>/dev/null && ls -d */ | tr -d /); do
+    if [ "$s" = chat ]; then T=chat; TM=(tmux); n=nudnik; else T=$s; TM=(tmux -L "$s"); n=$s; fi
+    [ ! -S "$C/bridge-$n.sock" ] || { rm -f "state/dialog.$s" "state/dialog.$s.sent"; continue; }
+    f=state/dialog.$s; q=$(dialog)
+    [ -n "$q" ] || { rm -f "$f" "$f.sent"; continue; }
+    [ -e "$f" ] || touch "$f"
+    [ ! -e "$f.sent" ] && [ -n "$(find "$f" -mmin +14)" ] || continue
+    printf '⚠️ The %s chat has been waiting for your approval for 15 minutes: "%s"\nUntil it is answered, its timers and notices cannot reach it.\n' \
+      "$n" "$q" > "$f.sent"; send "$f.sent" || rm -f "$f.sent"; done
+  T=chat; TM=(tmux); }
+type_in() {   # type_in <line>: send via bridge socket if running, else type into tmux when ready
+  local i sock
+  sock="$C/bridge-$([ "$T" = chat ] && echo nudnik || echo "$T").sock"
+  if [ -S "$sock" ]; then
+    python3 -c 'import json,socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(5); s.connect(sys.argv[1]); s.sendall(json.dumps({"text":sys.argv[2]}).encode()+b"\n"); r=json.loads(s.recv(4096)); assert r.get("ok")' "$sock" "$1"
+    return $?
+  fi
+  ready || return 1
   "${TM[@]}" send-keys -t "$T" -l "$1"; sleep 0.3; "${TM[@]}" send-keys -t "$T" Enter
   for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; [ -z "$(typed)" ] && return 0; [ $i = 5 ] && "${TM[@]}" send-keys -t "$T" Enter; done
   "${TM[@]}" send-keys -t "$T" C-u; echo "the chat did not take the line; cleared it" >&2; return 1; }
@@ -87,9 +141,13 @@ case "${1:-}" in
     printf '[Service]\nType=oneshot\nExecStart=/usr/bin/systemctl --user restart nudnik-publisher.service\n' > $u/nudnik-publisher-restart.service
     printf '[Timer]\nOnCalendar=*-*-* 04:35 %s\n[Install]\nWantedBy=timers.target\n' "$TZ_NAME" > $u/nudnik-publisher-restart.timer
     printf '[Timer]\nOnCalendar=*:*:00/30\nAccuracySec=5s\n[Install]\nWantedBy=timers.target\n' > $u/nudnik-mailbox.timer
+    printf '[Service]\nType=oneshot\nEnvironment=%s\nExecStart=%s/bin/nudnik stage\n' "$P" "$N" > $u/nudnik-stage.service
+    { echo '[Path]'; for d in ~/.claude/channels/telegram*/ "$N/clips/"; do d=${d%/}; [[ $d == */clips ]] || d=$d/inbox; mkdir -p "$d"; echo "PathModified=$d"; done
+      printf '[Install]\nWantedBy=default.target\n'; } > $u/nudnik-stage.path
     systemctl --user daemon-reload && systemctl --user enable --now nudnik.timer nudnik-board.timer
     [ -z "${BOARD_URL:-}" ] || systemctl --user enable --now nudnik-publisher.service nudnik-publisher-restart.timer
     [ -z "${WATCH_CHATS:-}${WATCH_LIVE:-}" ] || systemctl --user enable --now nudnik-watch.timer nudnik-sweep.timer
+    [ -z "${UPLOAD_DIR:-}" ] || systemctl --user enable --now nudnik-stage.path
     if [ -s ~/.claude/channels/telegram/access.json ]; then
       systemctl --user enable --now nudnik-chat.service nudnik-chat-restart.timer nudnik-due.timer
       [ -z "${MAILBOX_CMD:-}" ] || systemctl --user enable --now nudnik-mailbox.timer
@@ -115,11 +173,11 @@ case "${1:-}" in
     "${x[@]}" new-session -d -s "$s" -x 200 -y 50 -c "$d" "${e:+env $e }claude ${c:+--continue} --permission-mode default \
       --remote-control $r -n $r --settings $N/chat/settings.json --add-dir $N --mcp-config $C/mcp.json \
       --channels plugin:telegram@claude-plugins-official" ;;
-  board)   # every 5 minutes: rebuild state/board.html (the task board, a private web page) from the task files. When
-           # it changed, type a fixed line into the publisher session, which republishes it to BOARD_URL (only an
-           # interactive session can publish pages). No AI unless the page changed.
+  board)   # every 5 minutes: rebuild state/board.html (the task board, a private web page) from the task files,
+           # and publish it to /var/lib/nudnik-web/board.html when present. No AI.
     o=$(BOARD_AREAS=${BOARD_AREAS:-} BOARD_BOTS=${BOARD_BOTS:-} BOARD_TITLE=${BOARD_TITLE:-} python3 -I tools/board-page.py)
-    [ "$o" = changed ] && [ -n "${BOARD_URL:-}" ] || exit 0
+    [ -d /var/lib/nudnik-web ] && [ -s state/board.html ] && install -m 644 state/board.html /var/lib/nudnik-web/board.html || true
+    [ "$o" = changed ] && [ -n "${BOARD_URL:-}" ] && [ ! -d /var/lib/nudnik-web ] || exit 0
     T=publisher; TM=(tmux -L publisher)
     type_in "republish $N/state/board.html to $BOARD_URL" || rm -f state/board.html.sha ;;   # busy: retry next time
   publisher)   # the small session that publishes the board: Haiku, the Artifact tool only, no plugins or MCP servers
@@ -127,19 +185,27 @@ case "${1:-}" in
     tmux -L publisher new-session -d -s publisher -x 200 -y 50 -c "$N/state" "claude --model haiku -n publisher \
       --permission-mode default --allowedTools Artifact --strict-mcp-config --setting-sources '' \
       --settings '{\"remoteControlAtStartup\":false}' \"\$(cat $N/prompts/publisher.md)\"" ;;
-  watch)   # every 3 minutes, 06:00-24:00, no AI: new WhatsApp messages, routed by rules (tools/watch.py), then react
+  watch)   # every 3 minutes, 06:00-24:00, no AI: new items from every source in WATCH_SOURCES (WhatsApp, Slack, mail,
+           # calendar, Drive, Zoom, the events site, Grafana), routed to the chat sessions by rules (tools/watch.py), then react
     exec 9>state/lock.watch; flock -n 9 || exit 0
     TZ_NAME=$TZ_NAME IGNORE_CHATS=${IGNORE_CHATS:-} WATCH_CHATS=${WATCH_CHATS:-} SESSION_AREAS=${SESSION_AREAS:-} \
-      python3 -I tools/watch.py >> state/events; react ;;
+      WATCH_SOURCES=${WATCH_SOURCES:-} WATCH_ROUTES=${WATCH_ROUTES:-} WATCH_HOME=${WATCH_HOME:-} \
+      WATCH_SLACK=${WATCH_SLACK:-} WATCH_SKIP=${WATCH_SKIP:-} WATCH_EVENTS_URL=${WATCH_EVENTS_URL:-} \
+      WATCH_CAL_DAYS=${WATCH_CAL_DAYS:-} \
+      python3 -I tools/watch.py >> state/events
+    [ ! -s state/watch-alert ] || { send state/watch-alert && rm -f state/watch-alert; }; react ;;
   sweep)   # hourly: Haiku with no tools keeps the watcher's unsure messages that matter and names their session.
            # Only lines it was given count (and only known session names).
     exec 9>state/lock.watch; flock -n 9 || exit 0; [ -s state/candidates ] || exit 0
     f=state/candidates.$$; mv state/candidates $f; names="nudnik $(ls sessions 2>/dev/null | tr '\n' ' ')"
-    if o=$(claude -p "$(cat prompts/sweep.md)
+    p="$(cat prompts/sweep.md)
 Sessions:
 $(sessions)
 Open tasks (id | title):
-$(rows open | cut -f2 | awk -F'|' '{gsub(/^ +| +$/, "", $3); gsub(/^ +| +$/, "", $7); print $3 " | " $7}')" --model haiku --tools "" --strict-mcp-config < $f 2>&1); then
+$(rows open | cut -f2 | awk -F'|' '{gsub(/^ +| +$/, "", $3); gsub(/^ +| +$/, "", $7); print $3 " | " $7}')"
+    if { agy_job sweep && o=$(agy_sealed "$p
+The lines:
+$(cat $f)"); } || o=$(claude -p "$p" --model haiku --tools "" --strict-mcp-config < $f 2>&1); then
       awk -F'\t' -v S="$names" 'BEGIN{n=split(S, a, " "); for (i = 1; i <= n; i++) known[a[i]]}
         NR == FNR {k = $0; sub(/^[^\t]*\t/, "", k); ok[k]; next}
         {k = $0; sub(/^[^\t]*\t/, "", k)} NF == 7 && (k in ok) {print (($1 in known) ? $1 : "nudnik") "\t" k}' $f - <<<"$o" >> state/events
@@ -148,15 +214,17 @@ $(rows open | cut -f2 | awk -F'|' '{gsub(/^ +| +$/, "", $3); gsub(/^ +| +$/, "",
   triage)   # triage <session> <events file>: one Sonnet run reconciles the events with the tasks (prompts/triage.md).
             # P0/P1 changes it writes to a notify file go to the owner from that session's bot, with no AI between.
     o=state/notify.$$; : > $o
-    run "$(cat prompts/triage.md)
+    tp="$(cat prompts/triage.md)
 Session: $(sessions | grep "^$2:"). NOTIFY file: $N/$o. Now: $(date '+%F %H:%M').
 Events:
-$(cat "$3")" sonnet || { rm -f $o; exit 1; }
+$(cat "$3")"
+    { agy_job triage && agy_run "$tp" "${AGY_TRIAGE_MODEL:-}"; } || run "$tp" sonnet || { rm -f $o; exit 1; }
     newsids; rm -f "$3"; [ -s $o ] || { rm -f $o; exit 0; }
     sed -i 's/^/🔔 /' $o; send $o "$(botenv "$2")" || cat $o >> state/notify.failed; rm -f $o ;;
   due)   # every minute: send reminders that are due straight to Telegram, with no AI in between. The chat writes
          # them to reminders/scheduled.tsv as "YYYY-MM-DD HH:MM<TAB>text"; sent lines move to reminders/done.tsv, and a
-         # line that fails to send stays for the next minute.
+         # line that fails to send stays for the next minute. First, the watchdog for chats stuck on a dialog, and stage.
+    watchdog || true; "$0" stage || true
     f=reminders/scheduled.tsv; [ -s $f ] || exit 0
     now=$(date '+%F %H:%M'); keep=$(mktemp); msg=$(mktemp)
     re='^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})[[:space:]]+(.*[^[:space:]])[[:space:]]*$'
@@ -172,19 +240,35 @@ $(cat "$3")" sonnet || { rm -f $o; exit 1; }
   mailbox)   # every 30 s: ring the chat session when the other assistant (or the owner, in the Sheet) left a message.
              # Only a fixed notice with message ids is typed in, never message text: the chat reads that with
              # mailbox_read, as untrusted data. Ids count as announced only once the chat took the notice.
-    [ -n "${MAILBOX_CMD:-}" ] || exit 0; tmux has-session -t chat 2>/dev/null || exit 0
+    [ -n "${MAILBOX_CMD:-}" ] || exit 0
+    [ -S "$C/bridge-nudnik.sock" ] || tmux has-session -t chat 2>/dev/null || exit 0
     ids=$($MAILBOX_CMD check | jq -r '.new | map(select(test("^[a-z]{1,8}-[0-9]{1,6}$"))) | join(" ")')
     [ -z "$ids" ] || { type_in "[mailbox] new message(s): $ids. Read them with mailbox_read." \
       && $MAILBOX_CMD announce $ids >/dev/null; } ;;
   ask)   # ask <line>: type a fixed line from a timer of the owner's into the chat (e.g. a nightly check). Retries
          # for 10 minutes while the chat is busy; if it never gets in, tells the owner on Telegram instead.
     [ -n "${2:-}" ] || { echo "usage: nudnik ask <line>" >&2; exit 1; }
-    for i in $(seq 20); do tmux has-session -t chat 2>/dev/null && type_in "$2" && exit 0; sleep 30; done
-    echo "nudnik: a scheduled check could not reach the chat: ${2:0:120}" > state/ask-fail; send state/ask-fail; exit 1 ;;
+    for i in $(seq 20); do { [ -S "$C/bridge-nudnik.sock" ] || tmux has-session -t chat 2>/dev/null; } && type_in "$2" && exit 0; sleep 30; done
+    "${TM[@]}" capture-pane -p -t "$T" > state/ask-fail.screen 2>/dev/null || true   # what the chat showed, to see why
+    q=$(dialog); echo "nudnik: a scheduled check could not reach the chat${q:+ (it is waiting for your approval: \"$q\")}: ${2:0:120}" \
+      > state/ask-fail; send state/ask-fail; exit 1 ;;
+  stage)   # when a file lands in a Telegram inbox, clips/ or transcripts/, or a chat saved one from WhatsApp (get_media): copy it to
+           # UPLOAD_DIR, the one folder of the assistant's that the Google server (another user) may read, so the chat
+           # can upload it to Drive. A file saved without its type (.bin) gets its real extension, so the chat can also
+           # read it. Copies older than 30 days go. A path unit runs this for Telegram and clips/; `due` runs it every
+           # minute for WhatsApp files, which land in a folder per conversation that a path unit cannot follow, and for transcripts.
+    [ -n "${UPLOAD_DIR:-}" ] || exit 0
+    for f in ~/.claude/channels/telegram*/inbox/* clips/* transcripts/* \
+        ~/.claude/projects/"$(tr / - <<<"$N")"*/*/tool-results/mcp-wa-blob-*; do [ -f "$f" ] || continue; b=${f##*/}
+      if [[ $b == *.bin || $b != *.* ]]; then e=$(file -b --extension "$f" | cut -d/ -f1)
+        [ "$e" = '???' ] || b=${b%.bin}.$e; fi
+      [ -e "$UPLOAD_DIR/$b" ] || install -m 640 -p "$f" "$UPLOAD_DIR/$b"; done
+    find "$UPLOAD_DIR" -type f -mtime +30 -delete ;;
   briefing)
     d=$(date +%F); last=$(ls briefing | grep -v "^$d" | tail -1 || true); last=${last%.md}
-    run "$(cat prompts/briefing.md)
-Today is $d, now $(date +%H:%M) ($TZ_NAME). Last briefing: ${last:-none}." || fail "the morning briefing failed"
+    bp="$(cat prompts/briefing.md)
+Today is $d, now $(date +%H:%M) ($TZ_NAME). Last briefing: ${last:-none}."
+    { agy_job briefing && agy_run "$bp" "${AGY_BRIEFING_MODEL:-}"; } || run "$bp" || fail "the morning briefing failed"
     [ -s "briefing/$d.md" ] || fail "the morning briefing wrote nothing"
     render; [ "${NOTIFY:-1}" = 0 ] || send "briefing/$d.md" ;;
   status) render; cat TASKS.md ;;
